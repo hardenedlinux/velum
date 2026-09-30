@@ -46,6 +46,9 @@ You are a helpful assistant. <instruction><|endofprompt|>
   Velum. The caller writes only the *instruction body* — via `--instruct`, or the
   per-segment `"instruct"` field of `--segments-file` — e.g.
   `--instruct "请用广东话表达。"`.
+  (`--segments-file` entries are `{"text", "instruct", "gap_after_ms"}`;
+  `gap_after_ms` is an optional per-segment trailing-silence override — see the
+  README's "Segmented input".)
 - Supplying the prefix or `<|endofprompt|>` yourself is an **error**: Velum
   refuses (nonzero exit) rather than silently de-duplicating.
 - `<|endofprompt|>` terminates the instruction and is required; upstream asserts

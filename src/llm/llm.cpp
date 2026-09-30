@@ -47,11 +47,12 @@ LLM::~LLM() {
   }
 }
 
-bool LLM::load(const std::string& path) {
+bool LLM::load(const std::string& path, bool* oom) {
+  if (oom) *oom = false;
   if (impl_->loaded) return true;
   impl_->backend = backend_init_best();
   if (!impl_->backend) return false;
-  if (!load_weights(path, impl_->backend, &impl_->w)) {
+  if (!load_weights(path, impl_->backend, &impl_->w, oom)) {
     ggml_backend_free(impl_->backend);
     impl_->backend = nullptr;
     return false;
@@ -99,7 +100,9 @@ bool LLM::build_lm_input(const std::vector<int>& text_tokens,
   return true;
 }
 
-bool LLM::prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug) {
+bool LLM::prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug,
+                  bool* oom) {
+  if (oom) *oom = false;
   if (!impl_ || !impl_->loaded) return false;
   if (L <= 0 || (int)lm_input.size() != (int64_t)L * HIDDEN) return false;
 
@@ -184,7 +187,11 @@ bool LLM::prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug) {
 
   ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, impl_->backend);
   if (!buf) {
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(
+        ctx, ggml_backend_get_default_buffer_type(impl_->backend));
+    report_oom(impl_->backend, "llm prefill graph", need);
     ggml_free(ctx);
+    if (oom) *oom = true;
     return false;
   }
   init.apply();
@@ -215,7 +222,9 @@ bool LLM::prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug) {
   return true;
 }
 
-bool LLM::decode(int token, std::vector<float>& logits, std::vector<float>* final_norm) {
+bool LLM::decode(int token, std::vector<float>& logits, std::vector<float>* final_norm,
+                 bool* oom) {
+  if (oom) *oom = false;
   if (!impl_ || !impl_->loaded) return false;
   if (token < 0 || token >= SPEECH_VOCAB) return false;
   if (impl_->cache_len <= 0) return false;  // prefill first
@@ -296,7 +305,11 @@ bool LLM::decode(int token, std::vector<float>& logits, std::vector<float>* fina
 
   ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, impl_->backend);
   if (!buf) {
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(
+        ctx, ggml_backend_get_default_buffer_type(impl_->backend));
+    report_oom(impl_->backend, "llm decode graph", need);
     ggml_free(ctx);
+    if (oom) *oom = true;
     return false;
   }
   init.apply();
@@ -327,7 +340,9 @@ bool LLM::decode(int token, std::vector<float>& logits, std::vector<float>* fina
 }
 
 bool LLM::generate(const std::vector<float>& lm_input, int L,
-                   int min_len, int max_len, unsigned seed, GenerationResult* out) {
+                   int min_len, int max_len, unsigned seed, GenerationResult* out,
+                   bool* oom) {
+  if (oom) *oom = false;
   if (!out) return false;
   *out = GenerationResult{};
   if (!impl_ || !impl_->loaded) return false;
@@ -336,7 +351,7 @@ bool LLM::generate(const std::vector<float>& lm_input, int L,
   // Prefill, then take the llm_decoder logits at the final position (the "prefill
   // logit" from which the first token is sampled).
   LLMDebug debug;
-  if (!prefill(lm_input, L, &debug)) return false;
+  if (!prefill(lm_input, L, &debug, oom)) return false;
   if ((int64_t)debug.logits.size() != (int64_t)L * SPEECH_VOCAB) return false;
 
   std::vector<float> logits(SPEECH_VOCAB);
@@ -365,7 +380,7 @@ bool LLM::generate(const std::vector<float>& lm_input, int L,
       break;
     }
     decoded_tokens.push_back(token);
-    if (!decode(token, logits)) return false;
+    if (!decode(token, logits, nullptr, oom)) return false;
   }
 
   out->tokens = std::move(decoded_tokens);

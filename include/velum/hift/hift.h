@@ -52,8 +52,9 @@ class HiftVocoder {
   HiftVocoder& operator=(const HiftVocoder&) = delete;
 
   // Load hift.gguf (produced by tools/convert_weights.py). Returns false on any
-  // error (missing file, missing tensor).
-  bool load(const std::string& gguf_path);
+  // error (missing file, missing tensor); when `oom` is non-null, it is set true
+  // iff the weight upload failed to allocate device memory.
+  bool load(const std::string& gguf_path, bool* oom = nullptr);
 
   // Load the SineGen2 fixed source buffers (rand_ini + the full 300 s
   // sine_waves bank) from the asset exported by tests/export_hift_source.py.
@@ -71,20 +72,51 @@ class HiftVocoder {
   // (1, 9) and `sine_waves` (1, T_mel*480, 9) are the fixed model-internal
   // buffers (consumed verbatim, never regenerated). `audio` is filled with the
   // (1, T_mel*480) output. Returns false if not loaded or an input has the
-  // wrong size.
+  // wrong size; when `oom` is non-null it is set true iff the conv-network graph
+  // buffer failed to allocate device memory.
   bool vocode(const std::vector<float>& mel,
               const std::vector<float>& rand_ini,
               const std::vector<float>& sine_waves,
               std::vector<float>& audio,
-              HiFTDebug* debug);
+              HiFTDebug* debug,
+              bool* oom = nullptr);
 
   // Production entry point: uses the source buffers loaded by load_source()
   // (slicing the bank to T_mel*480 rows). Equivalent to the 5-arg form called
   // with the loaded rand_ini and the first T_mel*480 rows of the loaded bank.
+  // When chunking is enabled (set_chunk_mel) and the mel is longer than one
+  // chunk, the conv network is run in overlapping chunks (global source + a
+  // single global ISTFT) so the peak graph buffer stays bounded; the output
+  // matches whole-sequence inference to float32 round-off (no phase jump at the
+  // chunk boundaries — the interior frames use the same inputs, differing only
+  // by CUDA GEMM accumulation order).
   bool vocode(const std::vector<float>& mel, std::vector<float>& audio,
-              HiFTDebug* debug = nullptr);
+              HiFTDebug* debug = nullptr,
+              bool* oom = nullptr);
+
+  // Enable chunked inference with at most `frames` mel frames per chunk; 0 (or
+  // negative) disables chunking and reverts to whole-sequence inference. The
+  // whole-sequence path is used automatically when the mel fits in one chunk.
+  void set_chunk_mel(int frames);
+
+  // Estimate the conv-network graph buffer size, in bytes, for a mel of `t_mel`
+  // frames, WITHOUT allocating it (builds the graph in a no_alloc scratch ctx
+  // and probes the graph allocator's peak via ggml_gallocr_reserve_n_size).
+  // Returns 0 if not loaded or on failure. The peak grows roughly linearly in
+  // T_mel; with buffer reuse it is no longer the VRAM bottleneck it was under
+  // the static allocator (~6.8 GiB for a single segment).
+  size_t estimate_graph_bytes(int t_mel) const;
 
  private:
+  // Chunked vocode: computes f0 + the source excitation once over the whole mel
+  // (phase-continuous, so chunk boundaries have no phase jump), then runs the
+  // conv network on overlapping mel/source chunks and assembles magnitude/phase
+  // for a single global ISTFT.
+  bool vocode_chunked(const std::vector<float>& mel,
+                      const std::vector<float>& rand_ini,
+                      const std::vector<float>& sine_waves,
+                      std::vector<float>& audio, bool* oom);
+
   struct Impl;
   Impl* impl_;
 };

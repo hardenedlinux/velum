@@ -82,6 +82,7 @@ ggml_tensor* attention(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, ggml_t
 // ---------------------------------------------------------------------------
 // gguf.cpp
 // ---------------------------------------------------------------------------
-bool load_weights(const std::string& path, ggml_backend_t backend, LLMWeights* out);
+bool load_weights(const std::string& path, ggml_backend_t backend, LLMWeights* out,
+                  bool* oom = nullptr);
 
 }  // namespace velum::llm

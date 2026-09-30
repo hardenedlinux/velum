@@ -151,7 +151,7 @@ ggml_tensor* repeat_interleave_2_ne0(ggml_context* ctx, ggml_tensor* x);
 // gguf.cpp
 // ---------------------------------------------------------------------------
 bool load_weights(const std::string& path, ggml_backend_t backend,
-                  FlowWeights* out, TimeMlpHost* time_mlp);
+                  FlowWeights* out, TimeMlpHost* time_mlp, bool* oom = nullptr);
 
 // ---------------------------------------------------------------------------
 // prelookahead.cpp

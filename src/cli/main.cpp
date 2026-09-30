@@ -43,6 +43,7 @@ struct Args {
   std::string dump_audio;
   int segment_gap_ms = 200;    // --segment-gap-ms: inter-segment silence
   std::string segments_dir;    // --segments-dir: optional per-segment wav output
+  int hift_chunk_mel = 100;    // --hift-chunk-mel: HiFT conv-net mel frames per chunk
   unsigned seed = 0;
 };
 
@@ -54,10 +55,12 @@ void usage(const char* argv0) {
     "  input (exactly one):\n"
     "  --text <str>           text to synthesize\n"
     "  --text-file <path>     read the text from a file ('-' = stdin)\n"
-    "  --segments-file <path> JSON array [{\"text\":\"...\",\"instruct\":\"...\"}, ...]\n"
-    "                         ('-' = stdin). `instruct` is the instruction *body*\n"
-    "                         (optional, falls back to --instruct); synthesized\n"
-    "                         into one wav with silence between segments.\n"
+    "  --segments-file <path> JSON array [{\"text\":\"...\",\"instruct\":\"...\",\n"
+    "                         \"gap_after_ms\":N}, ...] ('-' = stdin). `instruct`\n"
+    "                         is the instruction *body* (optional, falls back to\n"
+    "                         --instruct); `gap_after_ms` is optional per-segment\n"
+    "                         trailing silence (else --segment-gap-ms). Segments\n"
+    "                         are synthesized into one wav with silence between.\n"
     "\n"
     "  --prompt-dir <dir>   pre-extracted prompt bundle (default build/prompt):\n"
     "                         prompt_tokens.i32  (P int32 speech tokens)\n"
@@ -68,11 +71,17 @@ void usage(const char* argv0) {
     "  --instruct <str>     instruction body (Velum adds the \"You are a helpful\n"
     "                         assistant. \" prefix and <|endofprompt|>); also the\n"
     "                         fallback for --segments-file entries lacking one\n"
-    "  --segment-gap-ms <n> inter-segment silence for --segments-file (default 200)\n"
+    "  --segment-gap-ms <n> default inter-segment silence for --segments-file\n"
+    "                         (ms, default 200); a segment's gap_after_ms wins\n"
     "  --segments-dir <dir> also write each segment's wav (segment_001.wav, ...)\n"
     "  --seed <n>           LLM sampling seed (default 0)\n"
     "  --llm/--flow/--hift <gguf>         model files (default models/*.gguf)\n"
     "  --hift-source <bin>  SineGen2 source asset (default build/hift_source.bin)\n"
+    "  --hift-chunk-mel <n> HiFT conv-net mel frames per chunk (default 100 =\n"
+    "                       2 s audio; 0 = whole-sequence, no chunking). Chunking\n"
+    "                       bounds the HiFT graph-buffer peak (the VRAM bottleneck\n"
+    "                       that grows fastest with audio length) so it stays safe\n"
+    "                       on an 8 GiB card.\n"
     "  --flow-noise <bin>   CFM noise asset (default build/flow_noise.bin)\n"
     "  --tokenizer-dir <dir>              (default build/tokenizer)\n"
     "  --dump-tokens <i32>  also write generated speech tokens (int32)\n"
@@ -103,6 +112,7 @@ bool parse_args(int argc, char** argv, Args* a) {
     else if (k == "--flow")      { v = need(i); if (!v) return false; a->flow_gguf = v; }
     else if (k == "--hift")      { v = need(i); if (!v) return false; a->hift_gguf = v; }
     else if (k == "--hift-source"){ v = need(i); if (!v) return false; a->hift_source = v; }
+    else if (k == "--hift-chunk-mel"){ v = need(i); if (!v) return false; a->hift_chunk_mel = (int)std::strtol(v, nullptr, 10); }
     else if (k == "--flow-noise"){ v = need(i); if (!v) return false; a->flow_noise = v; }
     else if (k == "--tokenizer-dir"){ v = need(i); if (!v) return false; a->tokenizer_dir = v; }
     else if (k == "--dump-tokens"){ v = need(i); if (!v) return false; a->dump_tokens = v; }
@@ -111,6 +121,7 @@ bool parse_args(int argc, char** argv, Args* a) {
     else return false;
   }
   if (a->segment_gap_ms < 0) a->segment_gap_ms = 0;
+  if (a->hift_chunk_mel < 0) a->hift_chunk_mel = 0;
   return !a->out_wav.empty();
 }
 
@@ -228,29 +239,36 @@ bool wrap_instruct(const std::string& body, const std::string& ctx,
 
 // One --segments-file entry with its instruct already wrapped into the full
 // prompt (the JSON "instruct" body, or the global --instruct fallback).
+// `gap_after_ms` is the optional per-segment silence that follows this entry;
+// -1 means "use the global --segment-gap-ms".
 struct Segment {
   std::string text;
   std::string instruct;
+  int gap_after_ms = -1;
 };
 
 // One unit of synthesis work. During Phase 1 (LLM) each job's `tokens` are
 // generated; during Phase 2 (vocoder) its `audio` + `mel` are produced. Jobs are
 // filled in two passes so the LLM (2.4 GiB) and the Flow DiT graph (~4 GiB) never
-// coexist in VRAM.
+// coexist in VRAM. During Phase 2 the Flow DiT graph and the HiFT vocoder graph
+// are the two length-proportional peaks; HiFT is chunked to bound its peak.
 struct Job {
   std::string instruct;
   std::string text;
+  int gap_after_ms = -1;  // per-segment trailing silence; -1 = global default
   std::vector<int32_t> tokens;
   std::vector<float> audio;
   std::vector<float> mel;
 };
 
-// Parse a --segments-file JSON array of {"text", "instruct"} objects. `instruct`
-// is optional per entry and holds an instruction *body* that is wrapped here via
-// wrap_instruct(); entries without one fall back to `default_instruct` (already
-// wrapped). `text` is passed through verbatim (Velum does not parse CosyVoice3
-// annotations). On any error prints a message naming the offending segment
-// (1-based) and returns false.
+// Parse a --segments-file JSON array of {"text", "instruct", "gap_after_ms"}
+// objects. `instruct` is optional per entry and holds an instruction *body* that
+// is wrapped here via wrap_instruct(); entries without one fall back to
+// `default_instruct` (already wrapped). `gap_after_ms` is an optional
+// non-negative integer: the silence placed *after* this segment, overriding
+// --segment-gap-ms (the last segment's value is ignored). `text` is passed
+// through verbatim (Velum does not parse CosyVoice3 annotations). On any error
+// prints a message naming the offending segment (1-based) and returns false.
 bool parse_segments(const std::string& raw, const std::string& default_instruct,
                     std::vector<Segment>* out) {
   nlohmann::json j;
@@ -275,7 +293,7 @@ bool parse_segments(const std::string& raw, const std::string& default_instruct,
       return false;
     }
     for (auto it = e.begin(); it != e.end(); ++it) {
-      if (it.key() != "text" && it.key() != "instruct") {
+      if (it.key() != "text" && it.key() != "instruct" && it.key() != "gap_after_ms") {
         std::fprintf(stderr, "velum: --segments-file: segment %zu has unknown field \"%s\"\n",
                      idx, it.key().c_str());
         return false;
@@ -299,7 +317,18 @@ bool parse_segments(const std::string& raw, const std::string& default_instruct,
       std::snprintf(ctx, sizeof(ctx), "segment %zu \"instruct\"", idx);
       if (!wrap_instruct(e["instruct"].get<std::string>(), ctx, &instruct)) return false;
     }
-    out->push_back({e["text"].get<std::string>(), instruct});
+    int gap_after_ms = -1;  // unset: use the global --segment-gap-ms
+    if (e.contains("gap_after_ms")) {
+      if (!e["gap_after_ms"].is_number_integer() ||
+          e["gap_after_ms"].get<int64_t>() < 0) {
+        std::fprintf(stderr,
+          "velum: --segments-file: segment %zu \"gap_after_ms\" must be a non-negative integer\n",
+          idx);
+        return false;
+      }
+      gap_after_ms = (int)e["gap_after_ms"].get<int64_t>();
+    }
+    out->push_back({e["text"].get<std::string>(), instruct, gap_after_ms});
   }
   return true;
 }
@@ -319,13 +348,21 @@ void fade_edges(std::vector<float>& audio, size_t fade) {
   }
 }
 
-// Concatenate per-segment audio into one wav, separated by `--segment-gap-ms`
-// of silence with a short de-click fade at each segment edge. Optionally writes
-// each segment's raw (pre-fade) audio to `--segments-dir`.
+// Concatenate per-segment audio into one wav, separated by silence with a short
+// de-click fade at each segment edge. The silence after segment s is its
+// `gap_after_ms` when set, else the global `--segment-gap-ms`; the last
+// segment's value is ignored (no trailing silence). Optionally writes each
+// segment's raw (pre-fade) audio to `--segments-dir`.
 int write_segments_output(const Args& a, std::vector<Job>& jobs) {
   const int sr = 24000;
   const size_t fade = (size_t)(5 * sr / 1000);                    // 5 ms de-click
-  const size_t gap = (size_t)((int64_t)a.segment_gap_ms * sr / 1000);
+
+  auto gap_after = [&](size_t s) -> size_t {
+    if (s + 1 >= jobs.size()) return 0;  // last segment: ignore gap_after_ms
+    const int gms = jobs[s].gap_after_ms >= 0 ? jobs[s].gap_after_ms
+                                              : a.segment_gap_ms;
+    return (size_t)((int64_t)gms * sr / 1000);
+  };
 
   if (!a.segments_dir.empty()) {
     std::error_code ec;
@@ -339,8 +376,6 @@ int write_segments_output(const Args& a, std::vector<Job>& jobs) {
 
   std::vector<float> combined;
   for (size_t s = 0; s < jobs.size(); s++) {
-    if (s > 0) combined.insert(combined.end(), gap, 0.0f);  // inter-segment silence
-
     // Optional per-segment wav: the raw synthesis, before the de-click fade.
     if (!a.segments_dir.empty()) {
       char name[64];
@@ -354,6 +389,7 @@ int write_segments_output(const Args& a, std::vector<Job>& jobs) {
 
     fade_edges(jobs[s].audio, fade);
     combined.insert(combined.end(), jobs[s].audio.begin(), jobs[s].audio.end());
+    combined.insert(combined.end(), gap_after(s), 0.0f);  // trailing silence
   }
 
   if (!write_wav(a.out_wav, combined, sr)) {
@@ -439,37 +475,55 @@ int main(int argc, char** argv) {
   std::vector<Job> jobs;
   if (!a.segments_file.empty()) {
     jobs.reserve(segments.size());
-    for (const auto& s : segments) jobs.push_back({s.instruct, s.text, {}, {}, {}});
+    for (const auto& s : segments)
+      jobs.push_back({s.instruct, s.text, s.gap_after_ms, {}, {}, {}});
   } else {
-    jobs.push_back({instruct_full, text, {}, {}, {}});
+    jobs.push_back({instruct_full, text, -1, {}, {}, {}});
   }
 
+  using Status = velum::pipeline::Status;
   velum::pipeline::Pipeline pipe;
 
   // Phase 1 (LLM): load the LLM once, generate every segment's speech tokens
   // back-to-back (only llm.reset() between segments), then release its weights
   // so they never coexist with the Flow DiT graph in VRAM.
-  if (!pipe.load_llm(a.llm_gguf, a.tokenizer_dir)) {
+  Status st = pipe.load_llm(a.llm_gguf, a.tokenizer_dir);
+  if (st != Status::kOk) {
     std::fprintf(stderr, "velum: LLM load failed\n");
-    return 1;
+    return (int)st;
   }
   for (size_t i = 0; i < jobs.size(); i++) {
-    if (!pipe.generate_tokens(jobs[i].instruct, jobs[i].text, a.seed, jobs[i].tokens)) {
+    st = pipe.generate_tokens(jobs[i].instruct, jobs[i].text, a.seed, jobs[i].tokens);
+    if (st != Status::kOk) {
       std::fprintf(stderr, "velum: LLM generation failed for segment %zu\n", i + 1);
-      return 1;
+      return (int)st;
     }
   }
   pipe.release_llm();
 
   // Phase 2 (vocoder): load Flow + HiFT once, decode every segment's tokens.
-  if (!pipe.load_vocoder(a.flow_gguf, a.hift_gguf, a.hift_source, a.flow_noise)) {
+  st = pipe.load_vocoder(a.flow_gguf, a.hift_gguf, a.hift_source, a.flow_noise);
+  if (st != Status::kOk) {
     std::fprintf(stderr, "velum: vocoder load failed\n");
-    return 1;
+    return (int)st;
   }
+  pipe.set_hift_chunk_mel(a.hift_chunk_mel);
+
+  // Pre-flight VRAM check: fail before producing any audio if a segment's Flow
+  // DiT graph does not fit in free device memory (exit code 3, "too long").
+  {
+    std::vector<std::vector<int32_t>> tok_all;
+    tok_all.reserve(jobs.size());
+    for (const auto& j : jobs) tok_all.push_back(j.tokens);
+    st = pipe.check_segments_fit(tok_all, prompt);
+    if (st != Status::kOk) return (int)st;
+  }
+
   for (size_t i = 0; i < jobs.size(); i++) {
-    if (!pipe.decode(jobs[i].tokens, prompt, jobs[i].audio, jobs[i].mel)) {
+    st = pipe.decode(jobs[i].tokens, prompt, jobs[i].audio, jobs[i].mel);
+    if (st != Status::kOk) {
       std::fprintf(stderr, "velum: decode failed for segment %zu\n", i + 1);
-      return 1;
+      return (int)st;
     }
   }
 

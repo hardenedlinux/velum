@@ -36,8 +36,10 @@ class LLM {
   LLM(const LLM&) = delete;
   LLM& operator=(const LLM&) = delete;
 
-  // Load weights from an llm.gguf produced by tools/convert_weights.py.
-  bool load(const std::string& path);
+  // Load weights from an llm.gguf produced by tools/convert_weights.py. When
+  // `oom` is non-null it is set true iff the weight upload failed to allocate
+  // device memory.
+  bool load(const std::string& path, bool* oom = nullptr);
 
   // Run the Qwen2 prefill (causal) over `lm_input` (1, L, 896) row-major.
   // `lm_input` is the already-concatenated embedding sequence
@@ -45,7 +47,8 @@ class LLM {
   // Populates the internal KV cache so a following decode() continues
   // autoregressively from position L. Returns false on error. When `debug` is
   // non-null, captures the 24 per-layer hidden states and the llm_decoder logits.
-  bool prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug = nullptr);
+  bool prefill(const std::vector<float>& lm_input, int L, LLMDebug* debug = nullptr,
+               bool* oom = nullptr);
 
   // Assemble the CosyVoice3LM prefill embedding sequence from token ids (the
   // voice-cloning branch). This is exactly what CosyVoice3LM.inference builds:
@@ -72,7 +75,8 @@ class LLM {
   // `final_norm` is non-null, the model.norm output (HIDDEN floats) is written
   // there. Appends the new key/value to the cache. Returns false on error.
   bool decode(int token, std::vector<float>& logits,
-              std::vector<float>* final_norm = nullptr);
+              std::vector<float>* final_norm = nullptr,
+              bool* oom = nullptr);
 
     // Number of tokens currently held in the KV cache (0 until prefill runs).
   int cache_len() const;
@@ -90,7 +94,8 @@ class LLM {
   // same gate as CosyVoice3LM.inference_wrapper). Results are written to `out`
   // (must be non-null); returns false on error.
   bool generate(const std::vector<float>& lm_input, int L,
-                int min_len, int max_len, unsigned seed, GenerationResult* out);
+                int min_len, int max_len, unsigned seed, GenerationResult* out,
+                bool* oom = nullptr);
 
   // Reset the per-synthesis inference state (KV cache + position counter)
   // without unloading the resident weights or backend. Called between segments

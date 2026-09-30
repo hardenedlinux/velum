@@ -12,6 +12,7 @@ ggml_tensor* new_input3(ggml_context* ctx, ggml_type type, int64_t ne0, int64_t 
   ggml_tensor* t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
   ggml_set_name(t, name);
   ggml_set_input(t);
+  ggml_set_output(t);  // externally written; must not be reused across the 10 steps
   return t;
 }
 
@@ -20,6 +21,7 @@ ggml_tensor* new_input2(ggml_context* ctx, ggml_type type, int64_t ne0, int64_t 
   ggml_tensor* t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
   ggml_set_name(t, name);
   ggml_set_input(t);
+  ggml_set_output(t);  // externally written; must not be reused across the 10 steps
   return t;
 }
 
@@ -93,6 +95,7 @@ DiTGraph build_dit(ggml_context* ctx, const FlowWeights& w, int T, int B, Tensor
   // Position ids [0..T-1]. Data is written by the caller after the graph is
   // allocated on the backend (with no_alloc=true there is no data pointer yet).
   ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+  ggml_set_output(pos);  // written once before the step loop, read every step
   g.pos = pos;
 
   // Space A -> Space B ([feature, seq, batch] = PyTorch (B, T, C)).

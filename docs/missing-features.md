@@ -44,3 +44,16 @@ surfaces.
   upstream side. Velum deliberately does not implement the DSL itself — it
   implements the two things the DSL compiles down to: the annotation syntax
   (`docs/annotation-syntax.md`) and per-segment input (`--segments-file`).
+- **Flow chunked inference (OOM mitigation)**: **not done this iteration.** The
+  Flow DiT compute graph used to grow ~29 MiB per speech token under the static
+  allocator (≈4.2 GiB for ~100 tokens), making it one of the two VRAM bottlenecks;
+  it now runs through the ggml *graph allocator* (`ggml_gallocr`), which reuses
+  buffers across a graph's topological order, so it is ~80 MiB for a 12.8 s segment
+  and caps segments at ~135 s on an 8 GiB card (its T×T attention scores grow
+  quadratically). HiFT's conv-network *activation* graph (weights ~0.08 GiB) is the
+  other former bottleneck and has been chunked (see `--hift-chunk-mel`); Flow is
+  not, and no longer needs to be. A chunked Flow path would still exist upstream as
+  the streaming reference — `token2wav(finalize=False)`, the "streaming inference"
+  row above — and it would **not** be byte-identical to
+  whole-sequence inference: the overlapping window edges are re-computed and faded,
+  so it trades numerical parity for lower peak VRAM.

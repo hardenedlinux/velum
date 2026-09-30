@@ -41,17 +41,59 @@ inline ggml_backend_t backend_init_best() {
   return b;
 }
 
+// True when `backend` is a GPU device (CUDA/HIP). Only GPU backends report
+// meaningful *device* memory; the CPU backend reports host RAM, which is not
+// the OOM limit the Flow DiT / HiFT graphs are sized against.
+inline bool backend_is_gpu(ggml_backend_t backend) {
+  ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+  return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+
+// Query free / total device memory of `backend`, in bytes. Returns false when
+// the backend has no device-memory reporting (writes 0 to both out params).
+inline bool backend_memory(ggml_backend_t backend, size_t* free, size_t* total) {
+  ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+  if (!dev) {
+    if (free) *free = 0;
+    if (total) *total = 0;
+    return false;
+  }
+  size_t f = 0, t = 0;
+  ggml_backend_dev_memory(dev, &f, &t);
+  if (free) *free = f;
+  if (total) *total = t;
+  return true;
+}
+
+// Print the standardized out-of-memory diagnostic for `stage`: the bytes needed
+// vs the backend's current free device memory (MiB, 1 decimal). This is the one
+// message format every allocation site uses so the CLI exit code 3 is always
+// paired with a greppable "velum: out of memory: <stage>" line.
+inline void report_oom(ggml_backend_t backend, const char* stage, size_t need_bytes) {
+  size_t free = 0;
+  backend_memory(backend, &free, nullptr);
+  fprintf(stderr, "velum: out of memory: %s: need %.1f MiB, free %.1f MiB\n",
+          stage, (double)need_bytes / (1024.0 * 1024.0),
+          (double)free / (1024.0 * 1024.0));
+}
+
 // Upload every tensor in `wctx` (which must have been created by
 // gguf_init_from_file with no_alloc=true) into a `backend` buffer, reading the
 // raw bytes straight out of the gguf file. Returns the buffer (owned by the
-// caller; free with ggml_backend_buffer_free). Returns nullptr on failure.
+// caller; free with ggml_backend_buffer_free). Returns nullptr on failure; when
+// `oom` is non-null and the failure is a device allocation failure, *oom is set.
 inline ggml_backend_buffer_t upload_gguf_weights(gguf_context* gctx,
                                                  ggml_context* wctx,
                                                  ggml_backend_t backend,
-                                                 const std::string& path) {
+                                                 const std::string& path,
+                                                 bool* oom = nullptr) {
+  if (oom) *oom = false;
   ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(wctx, backend);
   if (!buf) {
-    fprintf(stderr, "velum: ggml_backend_alloc_ctx_tensors returned null\n");
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(
+        wctx, ggml_backend_get_default_buffer_type(backend));
+    report_oom(backend, "weight upload", need);
+    if (oom) *oom = true;
     return nullptr;
   }
 

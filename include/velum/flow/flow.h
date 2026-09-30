@@ -44,8 +44,9 @@ class FlowDecoder {
   FlowDecoder& operator=(const FlowDecoder&) = delete;
 
   // Load flow.gguf (produced by tools/convert_weights.py). Returns false on
-  // any error (missing file, missing tensor).
-  bool load(const std::string& gguf_path);
+  // any error (missing file, missing tensor); when `oom` is non-null, it is set
+  // true iff the weight upload failed to allocate device memory.
+  bool load(const std::string& gguf_path, bool* oom = nullptr);
 
   // Load the CFM deterministic seed-noise bank (1, 80, 15000) from the asset
   // exported by tests/export_flow_noise.py. Not in flow.gguf — the reference
@@ -57,14 +58,17 @@ class FlowDecoder {
   // token -> mel. All inputs are laid out as the PyTorch reference emits them
   // (numpy row-major). `noise_z` is the deterministic CFM seed noise, shape
   // (1, 80, MEL_T) where MEL_T = (prompt_tokens + tokens) * 2. `mel` is filled
-  // with the (1, 80, MEL_T - prompt_feat_len) output.
+  // with the (1, 80, MEL_T - prompt_feat_len) output. When `oom` is non-null it
+  // is set true iff the frontend or DiT graph buffer failed to allocate device
+  // memory (the caller should exit with the out-of-memory code).
   bool infer(const std::vector<int32_t>& prompt_tokens,
              const std::vector<int32_t>& tokens,
              const std::vector<float>& prompt_feat,    // (1, mel_len1, 80)
              const std::vector<float>& spk_embedding,  // (1, 192)
              const std::vector<float>& noise_z,        // (1, 80, MEL_T)
              std::vector<float>& mel,
-             FlowDebug* debug);
+             FlowDebug* debug,
+             bool* oom = nullptr);
 
   // Production entry point: uses the noise bank loaded by load_noise() (sliced
   // to MEL_T internally). Equivalent to the 7-arg form fed the first MEL_T
@@ -74,7 +78,23 @@ class FlowDecoder {
              const std::vector<float>& prompt_feat,
              const std::vector<float>& spk_embedding,
              std::vector<float>& mel,
-             FlowDebug* debug = nullptr);
+             FlowDebug* debug = nullptr,
+             bool* oom = nullptr);
+
+  // Estimate the Flow DiT compute-graph buffer size, in bytes, for a synthesis
+  // with `prompt_tokens` prompt tokens and `tokens` speech tokens, WITHOUT
+  // allocating it. Builds the DiT graph in a no_alloc scratch context and probes
+  // the graph allocator's peak via ggml_gallocr_reserve_n_size (topological
+  // buffer reuse; metadata only — no device memory committed). Returns 0 if not
+  // loaded or on a build failure. This is the length-proportional VRAM gate: the
+  // peak grows ~quadratically in MEL_T = (prompt_tokens + tokens) * 2 (the T×T
+  // attention scores), so on an 8 GiB card it caps segments at ~135 s.
+  size_t estimate_dit_bytes(int prompt_tokens, int tokens) const;
+
+  // Free device memory of the active backend, in bytes. Returns false (and
+  // writes 0) when the backend has no device-memory reporting (e.g. CPU); only
+  // GPU backends are gated on free VRAM.
+  bool free_device_memory(size_t* free_out) const;
 
  private:
   struct Impl;

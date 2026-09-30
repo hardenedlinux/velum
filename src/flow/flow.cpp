@@ -46,11 +46,12 @@ FlowDecoder::~FlowDecoder() {
   }
 }
 
-bool FlowDecoder::load(const std::string& path) {
+bool FlowDecoder::load(const std::string& path, bool* oom) {
+  if (oom) *oom = false;
   if (impl_->loaded) return true;
   impl_->backend = backend_init_best();
   if (!impl_->backend) return false;
-  if (!load_weights(path, impl_->backend, &impl_->w, &impl_->time_mlp)) {
+  if (!load_weights(path, impl_->backend, &impl_->w, &impl_->time_mlp, oom)) {
     ggml_backend_free(impl_->backend);
     impl_->backend = nullptr;
     return false;
@@ -107,13 +108,51 @@ bool FlowDecoder::load_noise(const std::string& path) {
   return true;
 }
 
+size_t FlowDecoder::estimate_dit_bytes(int prompt_tokens, int tokens) const {
+  if (!impl_ || !impl_->loaded) return 0;
+  const int MEL_T = (prompt_tokens + tokens) * TOKEN_MEL_RATIO;
+  const int B = 2;
+  // Mirror the scratch context sizing used by the real DiT build in infer().
+  const size_t dit_mem =
+      ggml_tensor_overhead() * (size_t)65536 +
+      ggml_graph_overhead_custom(8192, false);
+  ggml_init_params dp = {.mem_size = dit_mem, .mem_buffer = nullptr, .no_alloc = true};
+  ggml_context* dctx = ggml_init(dp);
+  if (!dctx) return 0;
+  TensorInit init;
+  DiTGraph g = build_dit(dctx, impl_->w, MEL_T, B, &init);
+  // The graph allocator reuses buffers across each tensor's topological lifetime,
+  // so the peak compute-buffer size is far below the sum of every intermediate.
+  // Probe that actual size WITHOUT committing device memory (reserve_n_size is a
+  // measure-only pass): this is the number the pre-check compares against free
+  // VRAM, and it stays accurate as the model structure / allocation strategy
+  // changes.
+  ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(impl_->backend);
+  ggml_gallocr_t galloc = ggml_gallocr_new(buft);
+  size_t nbytes = 0;
+  ggml_gallocr_reserve_n_size(galloc, g.gf, nullptr, nullptr, &nbytes);
+  ggml_gallocr_free(galloc);
+  ggml_free(dctx);
+  return nbytes;
+}
+
+bool FlowDecoder::free_device_memory(size_t* free_out) const {
+  if (!impl_ || !impl_->backend) return false;
+  // Only GPU backends are gated on free VRAM; the CPU backend reports host RAM,
+  // which is not the fixed limit the Flow DiT graph is sized against.
+  if (!backend_is_gpu(impl_->backend)) return false;
+  return backend_memory(impl_->backend, free_out, nullptr);
+}
+
 bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
                         const std::vector<int32_t>& tokens,
                         const std::vector<float>& prompt_feat,
                         const std::vector<float>& spk_embedding,
                         const std::vector<float>& noise_z,
                         std::vector<float>& mel,
-                        FlowDebug* debug) {
+                        FlowDebug* debug,
+                        bool* oom) {
+  if (oom) *oom = false;
   if (!impl_ || !impl_->loaded) return false;
 
   const int P  = (int)prompt_tokens.size();                 // 4
@@ -161,6 +200,14 @@ bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
   ggml_build_forward_expand(fg, cond);
 
   ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors(fctx, impl_->backend);
+  if (!fbuf) {
+    const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(
+        fctx, ggml_backend_get_default_buffer_type(impl_->backend));
+    report_oom(impl_->backend, "flow frontend graph", need);
+    ggml_free(fctx);
+    if (oom) *oom = true;
+    return false;
+  }
   ggml_backend_tensor_set(f_spk, spk_embedding.data(), 0, sizeof(float) * spk_embedding.size());
   ggml_backend_tensor_set(f_tok, tok_idx.data(), 0, sizeof(int32_t) * Tseq);
   ggml_backend_tensor_set(f_pf, prompt_feat.data(), 0, sizeof(float) * prompt_feat.size());
@@ -196,7 +243,32 @@ bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
 
   TensorInit init;
   DiTGraph g = build_dit(dctx, impl_->w, MEL_T, B, &init);
-  ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors(dctx, impl_->backend);
+
+  // The DiT graph is built once and run N_TIMESTEPS times with only x/t_emb
+  // rewritten per step. The static ctx allocator held every intermediate
+  // activation simultaneously (~8100 MiB at T=640); the graph allocator reuses
+  // buffers across each tensor's topological lifetime, so the peak is the width
+  // of the longest live chain — byte-identical output at a fraction of the
+  // memory. When debug capture is requested, pin the captured intermediates so
+  // they are not reused before being read back after the step.
+  ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(impl_->backend);
+  ggml_gallocr_t galloc = ggml_gallocr_new(buft);
+  if (debug) {
+    ggml_set_output(g.input_proj);
+    ggml_set_output(g.conv_pos);
+    ggml_set_output(g.input_embed);
+    for (int i = 0; i < DEPTH; i++) ggml_set_output(g.blocks[i]);
+    ggml_set_output(g.norm_out);
+  }
+  if (!ggml_gallocr_reserve(galloc, g.gf) || !ggml_gallocr_alloc_graph(galloc, g.gf)) {
+    size_t need = 0;
+    ggml_gallocr_reserve_n_size(galloc, g.gf, nullptr, nullptr, &need);
+    report_oom(impl_->backend, "flow DiT graph", need);
+    ggml_gallocr_free(galloc);
+    ggml_free(dctx);
+    if (oom) *oom = true;
+    return false;
+  }
   init.apply();
 
   // t_span = 1 - cos(linspace(0, 1, 11) * pi/2)
@@ -281,7 +353,7 @@ bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
 
   if (debug) debug->feat = mel;
 
-  if (dbuf) ggml_backend_buffer_free(dbuf);
+  ggml_gallocr_free(galloc);
   ggml_free(dctx);
   return true;
 }
@@ -291,7 +363,9 @@ bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
                         const std::vector<float>& prompt_feat,
                         const std::vector<float>& spk_embedding,
                         std::vector<float>& mel,
-                        FlowDebug* debug) {
+                        FlowDebug* debug,
+                        bool* oom) {
+  if (oom) *oom = false;
   if (!impl_ || !impl_->loaded || !impl_->noise_loaded) return false;
   const int MEL_T = ((int)prompt_tokens.size() + (int)tokens.size()) * TOKEN_MEL_RATIO;
   const size_t n_xy = (size_t)MEL_T * MEL_DIM;
@@ -304,7 +378,8 @@ bool FlowDecoder::infer(const std::vector<int32_t>& prompt_tokens,
       noise_z[(size_t)c * MEL_T + t] =
           impl_->rand_noise[(size_t)c * NOISE_MAX_FRAMES + t];
 
-  return infer(prompt_tokens, tokens, prompt_feat, spk_embedding, noise_z, mel, debug);
+  return infer(prompt_tokens, tokens, prompt_feat, spk_embedding, noise_z, mel,
+               debug, oom);
 }
 
 }  // namespace velum::flow

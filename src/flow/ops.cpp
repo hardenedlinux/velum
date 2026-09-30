@@ -11,6 +11,10 @@ namespace {
 // and written once the tensors are placed in the backend buffer.
 ggml_tensor* make_one(ggml_context* ctx, TensorInit* init) {
   ggml_tensor* t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+  // Pin the constant: it is written once (via `init`) before the CFM step loop
+  // and read on every step, so the graph allocator must never reuse its buffer
+  // for a later tensor (the DiT graph is re-run 10x with the same layout).
+  ggml_set_output(t);
   init->fill_scalar(t, 1.0f);
   return t;
 }

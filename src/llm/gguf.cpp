@@ -27,7 +27,8 @@ const char* layer_prefix(char* buf, size_t cap, int i) {
 
 }  // namespace
 
-bool load_weights(const std::string& path, ggml_backend_t backend, LLMWeights* out) {
+bool load_weights(const std::string& path, ggml_backend_t backend, LLMWeights* out,
+                  bool* oom) {
   ggml_context* wctx = nullptr;
   struct gguf_init_params params = {
       /*.no_alloc =*/ true,  // tensors get their data in the backend buffer below
@@ -85,7 +86,7 @@ bool load_weights(const std::string& path, ggml_backend_t backend, LLMWeights* o
 
   // Upload the weights into the backend buffer (CPU keeps them in a host buffer,
   // CUDA in device memory).
-  out->buffer = upload_gguf_weights(gctx, wctx, backend, path);
+  out->buffer = upload_gguf_weights(gctx, wctx, backend, path, oom);
   gguf_free(gctx);
   if (!out->buffer) {
     ggml_free(wctx);

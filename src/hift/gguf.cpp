@@ -74,7 +74,8 @@ void load_resblock(ggml_context* ctx, const char* name, ResBlockW* out) {
 
 }  // namespace
 
-bool load_weights(const std::string& path, ggml_backend_t backend, HiFTWeights* out) {
+bool load_weights(const std::string& path, ggml_backend_t backend, HiFTWeights* out,
+                  bool* oom) {
   ggml_context* wctx = nullptr;
   struct gguf_init_params params = {
       /*.no_alloc =*/ true,  // tensors get their data in the backend buffer below
@@ -92,7 +93,7 @@ bool load_weights(const std::string& path, ggml_backend_t backend, HiFTWeights* 
   // Upload the weights into the backend buffer before anything reads them: the
   // host-side copies below (inv_alpha, f0/m_source weights) use
   // ggml_backend_tensor_get, which needs the data already in the buffer.
-  w->buffer = upload_gguf_weights(gctx, wctx, backend, path);
+  w->buffer = upload_gguf_weights(gctx, wctx, backend, path, oom);
   gguf_free(gctx);
   if (!w->buffer) {
     ggml_free(wctx);

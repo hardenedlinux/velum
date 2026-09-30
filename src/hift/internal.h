@@ -146,7 +146,8 @@ ggml_tensor* reflection_pad_left1(ggml_context* ctx, ggml_tensor* x);
 // ---------------------------------------------------------------------------
 // gguf.cpp
 // ---------------------------------------------------------------------------
-bool load_weights(const std::string& path, ggml_backend_t backend, HiFTWeights* out);
+bool load_weights(const std::string& path, ggml_backend_t backend, HiFTWeights* out,
+                  bool* oom = nullptr);
 
 // ---------------------------------------------------------------------------
 // source.cpp (host: float64 f0 predictor, float32 source/STFT/ISTFT)

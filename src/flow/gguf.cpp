@@ -28,7 +28,7 @@ const char* block_name(char* buf, size_t cap, int i, const char* tail) {
 }  // namespace
 
 bool load_weights(const std::string& path, ggml_backend_t backend,
-                  FlowWeights* out, TimeMlpHost* time_mlp) {
+                  FlowWeights* out, TimeMlpHost* time_mlp, bool* oom) {
   ggml_context* wctx = nullptr;
   struct gguf_init_params params = {
       /*.no_alloc =*/ true,  // tensors get their data in the backend buffer below
@@ -92,7 +92,7 @@ bool load_weights(const std::string& path, ggml_backend_t backend,
   // Upload the weights into the backend buffer (CPU keeps them in a host buffer,
   // CUDA in device memory). Must happen before any host copy below, which reads
   // the tensors back through the backend.
-  w->buffer = upload_gguf_weights(gctx, wctx, backend, path);
+  w->buffer = upload_gguf_weights(gctx, wctx, backend, path, oom);
   gguf_free(gctx);
   if (!w->buffer) {
     ggml_free(wctx);
