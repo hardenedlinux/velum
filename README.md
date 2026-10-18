@@ -421,6 +421,22 @@ for **every** synthesis — this is a deliberate, permanent design choice that
 keeps the decoder deterministic and reproducible, **not** a configurable option
 and **not** a per-run RNG. There is no seed flag for it (see `docs/FLOW.md`).
 
+关于模型权重
+
+Velum 是一个推理运行时，本身不包含、不分发任何模型权重。构建时会从模型的官方发布渠道（Hugging Face / ModelScope）下载权重，用户获取和使用这些权重，受模型发布方的许可条款约束。
+
+目前默认支持的 Fun-CosyVoice3-0.5B-2512 由 FunAudioLLM 发布，许可信息请以其官方仓库为准。是否可以将模型用于商业用途，由用户根据模型许可自行判断并承担责任。
+
+Velum 代码本身以 GPLv3 发布，与模型权重的许可相互独立。
+
+About model weights
+
+Velum is an inference runtime. It does not contain or redistribute any model weights. Weights are downloaded at build time from the model’s official distribution channels (Hugging Face / ModelScope), and your use of them is governed by the model publisher’s license.
+
+The default supported model, Fun-CosyVoice3-0.5B-2512, is published by FunAudioLLM; refer to its official repository for licensing terms. Whether a model may be used commercially is for you to determine under that model’s license.
+
+Velum’s code is licensed under GPLv3, independently of any model weights.
+
 ## Docs
 
 - `docs/ARCHITECTURE.md` — authoritative design.
